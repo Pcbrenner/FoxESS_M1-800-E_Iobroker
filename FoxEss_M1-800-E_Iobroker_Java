@@ -1,0 +1,210 @@
+const https = require("https");
+const crypto = require("crypto");
+
+const token = "DEIN_API_TOKEN_HIER";
+const sn = "DEINE_SERIENNUMMER_HIER";
+const deviceName = "M1_800_E";
+const timezone = "Europe/Berlin";
+const prefix = `foxess.0.${deviceName}`;
+const pollInterval = 60; // Sekunden
+const maxRetries = 3;
+const retryDelay = 3000;
+
+const variables = [
+    "pvPower",
+    "pv1Volt",
+    "pv1Current",
+	"pv1Power",
+    "pv2Volt",
+    "pv2Current",
+	"pv2Power",
+    "RVolt",
+    "RCurrent",
+    "RFreq",
+    "RPower",
+    "feedinPower",
+    "todayYield",
+    "generation",
+    "runningState",
+    "invTemperation",
+
+];
+
+schedule(`*/${pollInterval} * * * * *`, () => fetchData(maxRetries));
+
+function fetchData(retriesLeft) {
+    const path = "/op/v0/device/real/query";
+    const timestamp = Date.now().toString();
+    const signature = crypto.createHash("md5")
+        .update(path + "\\r\\n" + token + "\\r\\n" + timestamp)
+        .digest("hex");
+
+    const data = JSON.stringify({ sn: sn, variables: variables });
+
+    const options = {
+        hostname: "www.foxesscloud.com",
+        port: 443,
+        path: path,
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            "token": token,
+            "timestamp": timestamp,
+            "signature": signature,
+            "lang": "de"
+        },
+        timeout: 10000
+    };
+
+    const req = https.request(options, res => {
+        let raw = "";
+        res.on("data", chunk => raw += chunk);
+        res.on("end", () => {
+            try {
+                const json = JSON.parse(raw);
+                if (!json.result || !Array.isArray(json.result)) {
+                    console.warn("[FoxESS] ⚠️ Antwort unvollständig: " + String(raw));
+                    throw new Error("Fehlendes oder ungültiges result-Feld");
+                }
+
+                const datas = json.result[0].datas || [];
+                let logLine = "[FoxESS] ☀️🪟 ";
+
+                datas.forEach(data => {
+    const id = data.variable;
+    const val = data.value;
+
+    if (val === null || val === undefined) return;
+
+    const stateId = `${prefix}.${id}`;
+
+    // Werte ggf. in Watt umrechnen
+    let valueToStore = val;
+    if (["pvPower", "pv1Power", "pv2Power", "RPower", "feedinPower"/*, "loadPower"*/].includes(id)) {
+        valueToStore = Math.round(val * 1000);
+    }
+
+    // Statuswert lesbar umwandeln
+    if (id === "runningState") {
+        const readable = inverterStatusText(val);
+        createOrUpdateState(`${prefix}.runningStateText`, "Inverter Status (Text)", readable);
+        logLine += `Status: ${readable} | `;
+    }
+
+    // Werte loggen
+    if (id === "pvPower") logLine += `PV: ${valueToStore} W | `;
+    else if (id === "pv1Power") logLine += `PV1: ${valueToStore} W | `;
+    else if (id === "pv2Power") logLine += `PV2: ${valueToStore} W | `;
+    else if (id === "RPower") logLine += `Netz: ${valueToStore} W | `;
+    else if (id === "feedinPower") logLine += `Einspeisung: ${valueToStore} W | `;
+
+    // State schreiben
+    createOrUpdateState(stateId, id, valueToStore);
+});
+
+                // Statistik
+                const gen = datas.find(d => d.variable === "generation")?.value;
+                const today = datas.find(d => d.variable === "todayYield")?.value;
+                if (typeof today === "number") updateTodayStat(today);
+                if (typeof gen === "number") {
+                    updateMonthStat(gen);
+                    updateYearStat(gen);
+                }
+
+                console.log(logLine.trim());
+
+            } catch (err) {
+                console.error("[FoxESS] ❌ Fehler beim Verarbeiten: " + String(err.message));
+                retryFetch(retriesLeft);
+            }
+        });
+    });
+
+    req.on("error", err => {
+        console.error("[FoxESS] ❌ Anfragefehler: " + String(err.message));
+        retryFetch(retriesLeft);
+    });
+
+    req.write(data);
+    req.end();
+}
+
+function retryFetch(retriesLeft) {
+    if (retriesLeft > 1) {
+        console.warn(`[FoxESS] 🔁 Neuer Versuch in ${retryDelay / 1000}s...`);
+        setTimeout(() => fetchData(retriesLeft - 1), retryDelay);
+    } else {
+        console.error("[FoxESS] ❌ Alle Versuche fehlgeschlagen.");
+    }
+}
+
+function createOrUpdateState(id, name, value) {
+    if (!existsState(id)) {
+        createState(id, {
+            name: name,
+            type: typeof value === "number" ? "number" : "string",
+            role: "value",
+            read: true,
+            write: false
+        });
+    }
+    setState(id, { val: value, ack: true });
+}
+
+function inverterStatusText(code) {
+    const map = {
+        160: "Selbsttest", 161: "Wartet", 162: "Überprüfung",
+        163: "Einspeisung", 164: "Offgrid", 165: "Fehler",
+        166: "Dauerfehler", 167: "Standby", 168: "Update",
+        169: "FCT", 170: "Illegal"
+    };
+    return map[code] || `Unbekannt (${code})`;
+}
+
+// === 📊 Tagesstatistik ===
+function updateTodayStat(todayYield) {
+    const id = `${prefix}.stat.today_yield`;
+    createOrUpdateState(id, "Ertrag heute (kWh)", todayYield);
+}
+
+// === 📊 Monatsstatistik ===
+function updateMonthStat(totalGen) {
+    const now = new Date();
+    const monthKey = `${now.getFullYear()}-${(now.getMonth()+1).toString().padStart(2, "0")}`;
+    const baseId = `${prefix}.stat.month`;
+    const startId = `${baseId}.start`;
+    const yieldId = `${baseId}.yield`;
+
+    let start = getState(startId)?.val;
+    const lastKey = getState(`${baseId}.key`)?.val;
+
+    if (lastKey !== monthKey || typeof start !== "number") {
+        start = totalGen;
+        createOrUpdateState(startId, "Monatsstart (kWh)", start);
+        setState(`${baseId}.key`, { val: monthKey, ack: true });
+    }
+
+    const monthYield = totalGen - start;
+    createOrUpdateState(yieldId, "Ertrag Monat (kWh)", monthYield);
+}
+
+// === 📊 Jahresstatistik ===
+function updateYearStat(totalGen) {
+    const now = new Date();
+    const yearKey = `${now.getFullYear()}`;
+    const baseId = `${prefix}.stat.year`;
+    const startId = `${baseId}.start`;
+    const yieldId = `${baseId}.yield`;
+
+    let start = getState(startId)?.val;
+    const lastKey = getState(`${baseId}.key`)?.val;
+
+    if (lastKey !== yearKey || typeof start !== "number") {
+        start = totalGen;
+        createOrUpdateState(startId, "Jahresstart (kWh)", start);
+        setState(`${baseId}.key`, { val: yearKey, ack: true });
+    }
+
+    const yearYield = totalGen - start;
+    createOrUpdateState(yieldId, "Ertrag Jahr (kWh)", yearYield);
+}
